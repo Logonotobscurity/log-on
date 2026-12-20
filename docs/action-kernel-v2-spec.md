@@ -534,7 +534,8 @@ Use stable machine-readable codes.
 | No authenticated approver | `401 APPROVER_AUTH_REQUIRED` |
 | Unauthorised approver or tenant mismatch | `403 APPROVER_NOT_AUTHORIZED` |
 | Approval request does not exist or is no longer pending | `404 APPROVAL_NOT_PENDING` |
-| Interrupt ID mismatch or missing | `409 STALE_OR_MISSING_INTERRUPT` |
+| Missing interrupt ID | `400 MISSING_INTERRUPT_ID` |
+| Supplied interrupt ID does not match the current pause | `409 STALE_INTERRUPT` |
 | Action hash mismatch | `409 ACTION_HASH_MISMATCH` |
 | Policy version/hash mismatch | `409 POLICY_BINDING_STALE` |
 | Grant already consumed | `409 APPROVAL_GRANT_ALREADY_CONSUMED` |
