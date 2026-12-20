@@ -417,10 +417,10 @@ At minimum, the store must enforce:
 
 - Unique `approval_id` for each approval request.
 - Unique grant identifier.
-- Unique token digest.
-- At most one successful consumption per grant.
+- Unique `approval_id` in the grant table, so one approval request creates at most one grant.
+- At most one successful consumption per grant through the conditional `consumed_at IS NULL` update.
 - At most one approved decision per pending approval request.
-- Stable execution identifier for recovery.
+- Stable execution identifier and durable Action-execution record for recovery.
 - Durable decision-dispatch/outbox records.
 
 A queue may wake a dispatcher. It must not become the source of truth.
@@ -428,25 +428,29 @@ A queue may wake a dispatcher. It must not become the source of truth.
 Use a recoverable state transition:
 
 ```text
-PENDING
-  -> APPROVED + GRANT_ISSUED
-  -> CONSUMED + EXECUTION_INTENT
-  -> EXECUTING
-  -> COMPLETED | FAILED | OUTCOME_UNKNOWN
+Approval request:
+PENDING -> APPROVED | REJECTED | EXPIRED | REVOKED | SUPERSEDED
 
-PENDING
-  -> REJECTED | EXPIRED | REVOKED | SUPERSEDED
+Grant:
+created only for APPROVED request
+consumed_at IS NULL -> consumed_at set once
+
+Action execution:
+EXECUTION_INTENT -> EXECUTING
+  -> COMPLETED | FAILED | OUTCOME_UNKNOWN
 ```
 
 The decision record, grant row and resume outbox command must be committed together. The outbox stores an internal `grant_id` reference, not a bearer token. A recovery worker must be able to resume a committed decision if the process stops between persistence and LangGraph resume.
 
-The resume dispatcher must load and validate the grant from the durable store. The grant ID alone does not authorize execution. The Action Kernel performs the atomic consumption check at the execution boundary.
+The consumption transaction must also create or retrieve a durable Action-execution record with the stable `execution_id` and state `EXECUTION_INTENT`. The grant row stores that same `execution_id`. The execution record tracks dispatch and outcome; it is not a second approval-status field.
+
+The resume dispatcher must load and validate the grant from the durable store. The grant ID alone does not authorize execution. The Action Kernel performs the atomic consumption check at the execution boundary. If a worker retries after the grant has already been consumed, it must load the existing Action-execution record and recover or reconcile that same execution. It must not consume the grant again or create a new execution ID.
 
 Do not claim exactly-once external side effects. Use a stable idempotency key for each Action execution and pass it to the downstream adapter when supported.
 
 If a downstream system does not support idempotency and the process fails after a request may have reached it, mark the outcome as `OUTCOME_UNKNOWN`. Reconcile before retrying. Never repeat a possibly successful side effect just because the worker did not receive a response.
 
-The existing hash-chained audit log should receive an event containing the approval ID, Action hash, policy version, named approver, decision, grant ID, consumption result and execution outcome. Do not write raw approval tokens or unredacted sensitive Action parameters.
+The existing hash-chained audit log should receive an event containing the approval ID, Action hash, policy version, named approver, decision, grant ID, consumption result and execution outcome. Do not write grant credentials or unredacted sensitive Action parameters.
 
 The Approval store is the authoritative transactional record. The hash-chained audit log is the tamper-evident event history and must be recoverably reconciled with committed decision events.
 
@@ -640,7 +644,7 @@ This specification can move from Proposed to Accepted only after review of:
 1. The Action type and target mapping for the existing `send_report` tool.
 2. The trusted tenant-context source.
 3. The Approval store and transaction boundary.
-4. The token/grant transport between ApprovalService, LangGraph and the Action Kernel.
+4. The internal outbox-to-dispatcher grant-reference flow between ApprovalService, LangGraph and the Action Kernel. No bearer token or token digest is part of the initial design.
 5. The full policy-hash input manifest, including the Action registry, and the policy-version invalidation rule.
 6. The grant schema with no grant status field; Approval request status owns the decision state.
 7. The internal outbox `grant_id` flow with no bearer token or token digest in the first enforcement change.
