@@ -145,7 +145,7 @@ def test_cli_rejects_generic_approve_for_escalation_interrupt(tmp_path):
     assert started.returncode == 0, started.stdout + "\\n" + started.stderr
 
     import re
-    match = re.search(r"run_id:\\s*([A-Za-z0-9_-]+)", started.stdout)
+    match = re.search(r"run_id:\s*([A-Za-z0-9_-]+)", started.stdout)
     assert match, started.stdout
     run_id = match.group(1)
 
