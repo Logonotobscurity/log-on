@@ -66,7 +66,7 @@ def test_orchestrator_resume_rejects_forged_boolean_approval(tmp_path):
 
     # The current implementation accepts this call and executes the send_report step.
     # The v2 contract requires direct, grant-less resume to be refused before any tool runs.
-    with pytest.raises(RuntimeError):
+    with pytest.raises(ApprovalError):
         orch.resume(pending["run_id"], approved=True, approver="ada")
 
     assert orch.pending_node(pending["run_id"]) == "approval"
@@ -88,8 +88,10 @@ def test_approval_decision_requires_interrupt_id(tmp_path):
     with pytest.raises(ApprovalError) as exc:
         service.decide(pending["run_id"], True, "ada", interrupt_id=None)
 
-    assert exc.value.code == 409
+    # Missing is a malformed decision (400), not a stale binding (409).
+    assert exc.value.code == 400
     assert service.get(pending["run_id"]) is not None
+    assert orch.pending_node(pending["run_id"]) == "approval"
     assert_outbox_empty(Path(orch.outbox))
 
 
@@ -126,43 +128,39 @@ def test_cli_rejects_auto_approve_without_executing(tmp_path):
     strict=True,
     reason="The CLI currently routes --approve on an escalation interrupt through Orchestrator.resume.",
 )
-def test_cli_rejects_generic_approve_for_escalation_interrupt(tmp_path, monkeypatch):
-    monkeypatch.setenv("LOG_ON_LLM_PROVIDER", "none")
-    monkeypatch.setenv("LOG_ON_TRACE_EXPORTERS", "none")
-    monkeypatch.setenv("LOG_ON_MAX_ATTEMPTS", "3")
+def test_cli_rejects_generic_approve_for_escalation_interrupt(tmp_path):
+    env = cli_env()
 
-    from log_on.__main__ import build_orchestrator
-
-    # This deterministic Phase 3 case reaches the existing escalation interrupt.
-    orch = build_orchestrator(tmp_path, phase1=True, no_loop=False)
-    pending = orch.start("Look up customer C-9999")
-    assert pending["status"] == "awaiting_human"
-    assert orch.pending_node(pending["run_id"]) == "escalation"
-
-    result = subprocess.run(
+    # Start and pause through the CLI. The first process exits before the resume
+    # process opens the same SQLite checkpointer, avoiding competing connections.
+    started = subprocess.run(
         [
-            sys.executable,
-            "-m",
-            "log_on",
-            "--runs-dir",
-            str(tmp_path),
-            "--phase1",
-            "--resume",
-            pending["run_id"],
-            "--approve",
-            "--by",
-            "ada",
+            sys.executable, "-m", "log_on",
+            "--runs-dir", str(tmp_path),
+            "--phase1", "--max-attempts", "3",
+            "Look up customer C-9999",
         ],
-        capture_output=True,
-        text=True,
-        env=cli_env(),
-        cwd=ROOT,
-        timeout=120,
+        capture_output=True, text=True, env=env, cwd=ROOT, timeout=120,
     )
+    assert started.returncode == 0, started.stdout + "\\n" + started.stderr
 
-    assert result.returncode != 0, result.stdout + "\n" + result.stderr
+    import re
+    match = re.search(r"run_id:\\s*([A-Za-z0-9_-]+)", started.stdout)
+    assert match, started.stdout
+    run_id = match.group(1)
 
-    # A generic Action approval must not accept an escalation or clear its interrupt.
+    resumed = subprocess.run(
+        [
+            sys.executable, "-m", "log_on",
+            "--runs-dir", str(tmp_path),
+            "--phase1", "--resume", run_id, "--approve", "--by", "ada",
+        ],
+        capture_output=True, text=True, env=env, cwd=ROOT, timeout=120,
+    )
+    assert resumed.returncode != 0, resumed.stdout + "\\n" + resumed.stderr
+
+    # Reopen only after the resume process exits. Escalation must remain pending.
+    from log_on.__main__ import build_orchestrator
     reopened = build_orchestrator(tmp_path, phase1=True, no_loop=False)
-    assert reopened.pending_node(pending["run_id"]) == "escalation"
+    assert reopened.pending_node(run_id) == "escalation"
     assert_outbox_empty(tmp_path / "outbox.jsonl")
