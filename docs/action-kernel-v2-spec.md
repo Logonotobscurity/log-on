@@ -4,7 +4,7 @@ title: Action Kernel v2 — Approval Binding Specification
 cluster: platform
 version: 0.1.0
 status: proposed
-implementation_status: partial
+implementation_status: not_implemented
 verification_status: not_run
 source_repository: Logonotobscurity/log-on
 source_ref: main
@@ -268,6 +268,7 @@ Required fields:
 | `token_digest` | Digest of the one-time token; never store the raw token in the ledger. |
 | `approval_id` | Request that the human approved. |
 | `action_hash` | Exact Action approved. |
+| `capability_level` | Classified capability of the approved Action. |
 | `tenant_id` | Tenant binding. |
 | `run_id` | Run binding. |
 | `interrupt_id` | Interrupt binding. |
@@ -349,7 +350,10 @@ WHERE grant_id = :grant_id
   AND consumed_at IS NULL
   AND expires_at > CURRENT_TIMESTAMP
   AND action_hash = :current_action_hash
-  AND tenant_id = :trusted_tenant_id;
+  AND tenant_id = :trusted_tenant_id
+  AND policy_version = :current_policy_version
+  AND policy_hash = :current_policy_hash
+  AND status = 'approved';
 ```
 
 Exactly one row must be updated. Zero rows means refusal. Do not continue to the Action executor.
