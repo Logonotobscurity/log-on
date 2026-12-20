@@ -228,6 +228,26 @@ Changing only the object key order must not change the hash.
 
 The policy version is not part of the Action hash. It is a separate mandatory Approval-grant binding. A policy-version change invalidates a pending approval even when the Action hash is unchanged.
 
+### 6.4 Policy hash and Action registry binding
+
+The policy hash is a separate full SHA-256 digest. It binds the approval to the exact policy inputs active when the Action was classified and reviewed.
+
+The policy-hash input set must include:
+
+- Policy rules and policy configuration.
+- Permission and tool-risk mappings.
+- Guard and validation sources that can change an authorization outcome.
+- The complete Action registry used for Action-type validation, capability classification, schema identity/version and executor-adapter mapping.
+- Security-relevant environment settings that alter policy behaviour.
+
+The Action registry is a mandatory policy-hash input. A change from L3 to L2, a schema change, or a change in the Action-to-executor mapping must change the policy hash and invalidate pending grants.
+
+Construct the digest from a deterministic manifest of named inputs. Include each input name and its exact bytes or canonical serialized value. Include security-relevant environment setting names and effective values. Do not hash an unordered runtime representation.
+
+Return the complete 64-character lowercase SHA-256 hexadecimal digest. Do not truncate it to 16 characters.
+
+The Action hash remains exactly the four-field JCS projection defined above. The policy hash must not be inserted into the Action hash.
+
 The hash must be computed from the exact validated Action snapshot that the executor will later run.
 
 ## 7. Approval request and grant
@@ -254,7 +274,7 @@ Required fields:
 | `expires_at` | Approval-request expiry. |
 | `status` | Pending, approved, rejected, expired, revoked or superseded. |
 
-The request must be persisted before the interface presents it as pending.
+The request must be persisted before the interface presents it as pending. Its `status` field is the decision and lifecycle state. The grant record does not repeat that status.
 
 ### 7.2 Approval grant fields
 
@@ -264,9 +284,8 @@ Required fields:
 
 | Field | Purpose |
 |---|---|
-| `grant_id` | Unpredictable grant identifier. |
-| `token_digest` | Digest of the one-time token; never store the raw token in the ledger. |
-| `approval_id` | Request that the human approved. |
+| `grant_id` | Unpredictable internal grant identifier and primary key. It is not a bearer credential. |
+| `approval_id` | Request that the human approved; unique for one grant. |
 | `action_hash` | Exact Action approved. |
 | `capability_level` | Classified capability of the approved Action. |
 | `tenant_id` | Tenant binding. |
@@ -275,14 +294,18 @@ Required fields:
 | `approver_id` | Stable authenticated human identity. |
 | `approver_name` | Name resolved from the authenticated identity. |
 | `policy_version` | Policy version approved by the human. |
-| `policy_hash` | Policy hash captured at approval time. |
+| `policy_hash` | Full 64-character policy SHA-256 digest captured at approval time. |
 | `issued_at` | Grant issuance time. |
 | `expires_at` | Grant expiry. |
-| `consumed_at` | Null until successful consumption. |
+| `consumed_at` | Null until successful consumption. This is the single-use consumption indicator. |
 | `consumed_by` | Trusted executor identity that consumed the grant. |
 | `execution_id` | Stable Action execution identifier. |
 
-The raw token is a short-lived, high-entropy bearer value used only between trusted platform components. Do not return it to the browser, expose it through the public API, put it in prompts, or write it to logs. The durable grant record is authoritative.
+The grant has no separate `status` field. The Approval request owns the decision status. A grant row is created only after the request is approved. A grant is unconsumed exactly while `consumed_at IS NULL`; the parent request must also remain in the approved state.
+
+Do not create a bearer token or token digest for the first enforcement change. The executor obtains `grant_id` from the trusted outbox row committed in the same database transaction as the approval decision. The executor loads the grant from the durable store and validates its bindings. The browser, public API, planner, prompt and logs never receive a grant credential. `grant_id` is an internal database reference, not proof of authority.
+
+Add a bearer credential only if a later architecture requires a separate untrusted process to present a grant. That change requires its own threat model and specification.
 
 The Approval-grant expiry must not exceed the originating Approval request expiry. It should also have a short configurable post-approval lifetime. If the grant expires before consumption, the Action remains unexecuted and requires a new review.
 
@@ -294,9 +317,8 @@ The approver identity must come from verified authentication:
 
 - The web UI resolves the identity from the authenticated approver session/token.
 - The API resolves the identity from the authenticated principal.
-- The CLI must use a configured authenticated approver identity or a trusted local authentication adapter.
-
-A free-form `--by` argument is display metadata only. It cannot establish identity or authorize an Action.
+- The CLI must use a configured authenticated approver identity or a trusted local authentication adapter. A default string such as `rhonda` is not authentication.
+- The CLI must not treat a user-supplied `--by` value as proof of identity. It may be retained as display metadata only after the authenticated principal is established.
 
 Preserve the current rule that machine identities such as `system`, `bot`, `eval` and `auto-approve` cannot act as human approvers.
 
@@ -316,9 +338,11 @@ When a human approves an Action, the service must:
 8. Confirm that the policy version and policy hash still match the pending request and the active policy.
 9. Re-evaluate the four Action Gates. A revoked permission or changed policy cannot be overridden by an earlier approval.
 10. Verify that the approval request is still pending and unexpired.
-11. Atomically record the named human decision and create the grant record.
-12. Persist a durable resume command in an outbox or equivalent recoverable dispatch record.
-13. Resume the exact LangGraph interrupt through the trusted workflow runtime.
+11. In one database transaction, lock or conditionally update the pending Approval request, record the named human decision, create the grant row, and create an outbox row that references `grant_id`, `approval_id`, `run_id`, `interrupt_id` and `action_hash`.
+12. Commit the request decision, grant and outbox row atomically. The request status becomes `approved`. The grant is created only after this approval decision.
+13. Let a trusted dispatcher read the committed outbox row and resume the exact LangGraph interrupt using an internal typed approval reference. The dispatcher loads the grant by `grant_id`; no bearer token or token digest is required.
+
+The database transaction, not a process-local lock, arbitrates concurrent decisions. A uniqueness constraint must prevent more than one grant for one approval request. The outbox row is the durable handoff between approval persistence and graph resume.
 
 The approval decision must bind to the hash the human actually reviewed. Do not recompute a new hash and silently replace the pending request's hash.
 
@@ -328,35 +352,48 @@ The Action Kernel must verify and consume the grant immediately before the Actio
 
 It must verify:
 
-- Grant exists and has not been revoked.
-- Token digest matches.
-- Grant has not expired.
+- The grant exists.
+- The grant has not expired.
 - `consumed_at` is null.
-- Tenant matches.
-- Run and interrupt match.
+- The tenant, run and interrupt match the trusted execution context.
 - The current Action hash matches the grant's Action hash.
-- Policy version and policy hash remain acceptable.
-- The approval decision is approve.
-- The approval request has not already been resolved.
+- The current policy version and full policy hash match the grant.
+- The parent Approval request remains in `approved` state.
+- The grant has not already been used for another execution.
+
+The Approval request owns decision status. The grant has no `status` field. Rejection, expiry, revocation or supersession changes the request state and prevents grant consumption.
 
 Consumption must use a durable atomic operation. Conceptual SQL:
 
 ```sql
-UPDATE approval_grants
+UPDATE approval_grants AS g
 SET consumed_at = CURRENT_TIMESTAMP,
     consumed_by = :executor_id,
     execution_id = :execution_id
-WHERE grant_id = :grant_id
-  AND consumed_at IS NULL
-  AND expires_at > CURRENT_TIMESTAMP
-  AND action_hash = :current_action_hash
-  AND tenant_id = :trusted_tenant_id
-  AND policy_version = :current_policy_version
-  AND policy_hash = :current_policy_hash
-  AND status = 'approved';
+WHERE g.grant_id = :grant_id
+  AND g.consumed_at IS NULL
+  AND g.expires_at > CURRENT_TIMESTAMP
+  AND g.action_hash = :current_action_hash
+  AND g.tenant_id = :trusted_tenant_id
+  AND g.run_id = :current_run_id
+  AND g.interrupt_id = :current_interrupt_id
+  AND g.policy_version = :current_policy_version
+  AND g.policy_hash = :current_policy_hash
+  AND EXISTS (
+    SELECT 1
+    FROM approval_requests AS r
+    WHERE r.approval_id = g.approval_id
+      AND r.status = 'approved'
+      AND r.action_hash = :current_action_hash
+      AND r.tenant_id = :trusted_tenant_id
+      AND r.run_id = :current_run_id
+      AND r.interrupt_id = :current_interrupt_id
+      AND r.policy_version = :current_policy_version
+      AND r.policy_hash = :current_policy_hash
+  );
 ```
 
-Exactly one row must be updated. Zero rows means refusal. Do not continue to the Action executor.
+Exactly one row must be updated. Zero rows means refusal. Do not continue to the Action executor. The grant's `consumed_at IS NULL` condition is the single-use test; the request's `status = 'approved'` condition proves the decision remains valid.
 
 The implementation must use the database's transaction and concurrency controls. A Python process-local lock is not sufficient.
 
@@ -401,7 +438,9 @@ PENDING
   -> REJECTED | EXPIRED | REVOKED | SUPERSEDED
 ```
 
-The decision record and resume outbox command must be committed together. A recovery worker must be able to resume a committed decision if the process stops between persistence and LangGraph resume.
+The decision record, grant row and resume outbox command must be committed together. The outbox stores an internal `grant_id` reference, not a bearer token. A recovery worker must be able to resume a committed decision if the process stops between persistence and LangGraph resume.
+
+The resume dispatcher must load and validate the grant from the durable store. The grant ID alone does not authorize execution. The Action Kernel performs the atomic consumption check at the execution boundary.
 
 Do not claim exactly-once external side effects. Use a stable idempotency key for each Action execution and pass it to the downstream adapter when supported.
 
@@ -413,7 +452,7 @@ The Approval store is the authoritative transactional record. The hash-chained a
 
 ## 10. Direct resume and bypass prevention
 
-All execution paths must pass through the Action Kernel.
+All execution paths must pass through the Action Kernel. Extending `ApprovalService.decide()` is necessary but not sufficient: the Action executor is the final enforcement boundary.
 
 The following paths must not authorize an Action by themselves:
 
@@ -424,13 +463,40 @@ The following paths must not authorize an Action by themselves:
 - A tool annotation.
 - A client-supplied capability level.
 - A stale or missing interrupt ID.
-- A CLI `--auto-approve` option in a non-test environment.
+- A CLI `--auto-approve` option outside an isolated test harness.
+- A free-form CLI `--by` value or its current default string.
 
-The graph approval node must accept a trusted approval decision reference. It must not treat a plain boolean as proof of human approval.
+### 10.1 Approval interrupt
 
-The Action node must call the kernel before it calls `tool_caller`. No tool adapter or worker may bypass this boundary.
+For an approval interrupt:
 
-The existing `--auto-approve` behaviour may remain only in an isolated test harness with an explicit test-only configuration. It must be unavailable in production configuration. Tests must prove the restriction.
+- Only the trusted approval dispatcher may resume the approval node.
+- The dispatcher loads the grant through the outbox row committed with the decision.
+- The resume payload contains a typed internal approval reference, not a boolean approval assertion or bearer token.
+- The Action node recomputes the Action hash and asks the kernel to atomically consume the grant before any tool call.
+- Direct calls to `Orchestrator.resume(..., approved=True)` must refuse or be made inaccessible to external callers.
+
+### 10.2 Escalation interrupt
+
+An escalation interrupt is not an Action approval.
+
+- It must use a separate typed escalation decision API with only the permitted choices `accept`, `retry` or `abort`.
+- It must verify that the current pending node is `escalation` and that the supplied escalation interrupt is current.
+- It must establish the human actor through a trusted authentication mechanism.
+- It must not map `accept` to `approved=True` or route through the Action approval grant path.
+- A changed retry goal creates a new planning attempt. Any resulting Action is classified and gated from the beginning.
+
+### 10.3 CLI routing
+
+The CLI must not fall back from the approval service to a direct boolean resume.
+
+- `--resume RUN_ID --approve` and `--deny` are valid only when the pending node is `approval`; both must require the current interrupt ID and expected Action hash.
+- If the pending node is not `approval`, these commands refuse without resuming the graph.
+- `--accept`, `--abort` and `--retry-goal` are valid only for a pending `escalation` node and use the typed escalation API.
+- If the pending node is not `escalation`, these commands refuse without resuming the graph.
+- Remove `--auto-approve` from production operation. It may exist only in an isolated test harness guarded by an explicit test-only configuration that cannot be enabled by a normal user request.
+
+The Action node must call the kernel before it calls `tool_caller`. No CLI path, API route, graph helper, tool adapter or worker may bypass this boundary.
 
 ## 11. Interface requirements
 
@@ -485,9 +551,11 @@ Do not infer a canonical Action hash from an old redacted preview. Do not infer 
 
 On activation of v2:
 
-- Legacy pending approvals without a complete Action record must be expired, denied or superseded.
+- Do not migrate legacy pending checkpoints into v2 Approval requests or grants.
+- The current legacy interrupt represents one pause over every approval-gated plan step. It does not contain one independently bound Action approval per step.
+- Existing legacy pending checkpoints must expire or be explicitly rejected/denied. They must not be converted into grants by reconstructing hashes from redacted previews.
 - A new Action must be constructed and pass through classification and all four gates.
-- A new Approval request must be created when required.
+- A new Approval request must be created for each Action when required.
 - Existing audit events remain historical records; do not rewrite them.
 - Existing CLI and web callers must migrate together so no direct resume path remains.
 
@@ -506,6 +574,10 @@ On activation of v2:
 - Schema defaults are materialized before hashing.
 - Non-I-JSON and ambiguous inputs are refused.
 - Policy-version changes do not change the Action hash but do invalidate an existing grant.
+- The policy hash is a full 64-character lowercase SHA-256 digest.
+- Changing the Action registry's capability classification changes the policy hash.
+- Changing an Action schema identity/version or executor mapping changes the policy hash.
+- Reordering the deterministic policy-input manifest does not change the digest when its canonical order is preserved.
 
 ### 14.2 Approval binding tests
 
@@ -530,13 +602,23 @@ On activation of v2:
 - A duplicate resume command does not duplicate execution.
 - A process crash after decision persistence is recovered from the outbox.
 - A process crash after grant consumption does not cause a blind repeat.
-- The consumption record identifies the grant, Action hash, approver and executor.
+- The grant record identifies the approval request, Action hash, policy binding, approver and executor.
+- The grant schema has no `status` field; decision status belongs to the Approval request.
+- A grant is inserted only when the request is approved.
+- Grant consumption is determined by `consumed_at IS NULL`, together with the parent request remaining approved.
+- The decision, grant and outbox row commit atomically.
+- The executor loads `grant_id` from the trusted outbox row; no bearer token or token digest is created or transported.
 
 ### 14.4 Bypass and execution tests
 
-- Direct `Orchestrator.resume(approved=True)` cannot execute without a valid grant.
-- A raw boolean resume payload is refused.
-- `--auto-approve` is refused outside a test harness.
+- Direct `Orchestrator.resume(approved=True)` cannot execute an approval-required Action without a valid grant.
+- A raw boolean resume payload is refused at the approval node.
+- `--auto-approve` is refused in production configuration.
+- CLI `--resume --approve` and `--deny` refuse when the pending node is not `approval`; they do not call `orch.resume`.
+- CLI `--accept`, `--abort` and `--retry-goal` refuse when the pending node is not `escalation`.
+- Escalation decisions use a typed API and cannot create or consume an Action Approval grant.
+- Missing interrupt ID is refused by CLI, web and API.
+- Missing expected Action hash is refused by CLI, web and API.
 - The Action Kernel executes before `tool_caller`.
 - Changed plans require new approvals.
 - No tool adapter can execute an approval-required Action outside the kernel.
@@ -546,7 +628,8 @@ On activation of v2:
 
 - Decision and consumption events include the Action hash and policy version.
 - Audit chain verification remains valid.
-- Raw tokens never appear in audit records, feedback logs, traces or error responses.
+- No bearer token or token digest is created for the initial single-process/internal-outbox flow.
+- The internal `grant_id` reference is never exposed as a browser or public API credential.
 - Redaction does not remove fields needed to verify the Action binding.
 - Recovery does not silently omit a committed decision event.
 
@@ -558,9 +641,11 @@ This specification can move from Proposed to Accepted only after review of:
 2. The trusted tenant-context source.
 3. The Approval store and transaction boundary.
 4. The token/grant transport between ApprovalService, LangGraph and the Action Kernel.
-5. The policy-version and policy-hash invalidation rule.
-6. The direct-resume and test-only auto-approve restrictions.
-7. The legacy pending-interrupt migration rule.
+5. The full policy-hash input manifest, including the Action registry, and the policy-version invalidation rule.
+6. The grant schema with no grant status field; Approval request status owns the decision state.
+7. The internal outbox `grant_id` flow with no bearer token or token digest in the first enforcement change.
+8. The direct-resume, escalation-resume and test-only auto-approve restrictions across every CLI, web, API and graph path.
+9. The legacy pending-interrupt expiry/rejection rule; no conversion of legacy checkpoints into grants.
 
 Implementation can move to Verified only after the required tests pass against the actual repository commit and their evidence is recorded.
 
